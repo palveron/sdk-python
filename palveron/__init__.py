@@ -36,7 +36,7 @@ from typing import Any, Dict, Optional, Sequence
 
 import httpx
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 __all__ = [
     "Palveron",
     "AsyncPalveron",
@@ -63,26 +63,35 @@ class Decision(str, Enum):
     """
     Governance decision returned by ``/api/v1/verify``.
 
-    The gateway emits ``PASSED`` (Sprint 73+); ``ALLOWED`` is preserved
-    as an alias for older deployments. ``RATE_LIMITED`` is synthesised
-    client-side when the gateway returns 429, so callers can branch on
-    ``decision`` uniformly instead of catching an exception just for
-    rate-limit hits.
+    Every value the gateway can put into the ``decision`` field of a
+    ``/api/v1/verify`` answer has its own member (read from the gateway's
+    answer paths, held by ``tests/test_decisions.py``):
 
-    HTTP status code mapping (Sprint 87):
+    * ``PASSED`` → 200 — no rule restricted the input.
+    * ``MODIFIED`` → 200 — a rule masked or rewrote the input; use ``output``.
+    * ``ANONYMIZED`` → 200 — the built-in protection masked personal data
+      (names, e-mail addresses, …); use ``output``.
+    * ``REDACTED`` → 200 — the built-in protection masked a credential
+      (password, API key, private key, token); use ``output``.
+    * ``FLAGGED`` → 200 — a rule flagged the input; it passes unchanged.
+    * ``PENDING_APPROVAL`` → 202 — a person must approve before it proceeds.
+    * ``BLOCKED`` → 403 — the input must not proceed.
 
-    * ``PASSED`` / ``ALLOWED`` / ``MODIFIED`` / ``FLAGGED`` /
-      ``POLICY_CHANGE`` → 200 OK
-    * ``PENDING_APPROVAL`` → 202 Accepted
-    * ``BLOCKED`` → 403 Forbidden
-    * ``RATE_LIMITED`` → 429 Too Many Requests
-    * ``ERROR`` → transport/internal failure
+    ``ALLOWED`` and ``POLICY_CHANGE`` are kept for compatibility with code
+    written against earlier versions; ``/api/v1/verify`` does not send them.
+    ``RATE_LIMITED`` is synthesised client-side when the gateway answers 429,
+    so callers can branch on ``decision`` instead of catching an exception.
+    ``ERROR`` stands for an answer the SDK cannot read — including a decision
+    value this SDK version does not know. It is never a pass: ``is_allowed``
+    is ``False`` for it.
     """
 
     PASSED = "PASSED"
     ALLOWED = "ALLOWED"
     BLOCKED = "BLOCKED"
     MODIFIED = "MODIFIED"
+    ANONYMIZED = "ANONYMIZED"
+    REDACTED = "REDACTED"
     FLAGGED = "FLAGGED"
     PENDING_APPROVAL = "PENDING_APPROVAL"
     POLICY_CHANGE = "POLICY_CHANGE"
@@ -91,8 +100,8 @@ class Decision(str, Enum):
 
     @classmethod
     def _missing_(cls, value: Any) -> "Decision":
-        # Forward-compat: unknown decisions from a newer gateway should
-        # not raise — surface as ERROR so the caller can decide.
+        # Forward-compat: an unknown decision from a newer gateway does not
+        # raise — it surfaces as ERROR (never a pass) so the caller decides.
         logger.warning("Unknown Decision value from gateway: %r — falling back to ERROR", value)
         return cls.ERROR
 
@@ -177,6 +186,8 @@ class VerifyResponse:
     """Governance verification response."""
 
     decision: Decision
+    #: The text to use downstream. For ``MODIFIED``, ``ANONYMIZED`` and
+    #: ``REDACTED`` it is the masked form of the input (see ``is_masked``).
     output: str
     reason: str
     trace_id: str
@@ -201,6 +212,13 @@ class VerifyResponse:
     @property
     def is_blocked(self) -> bool:
         return self.decision == Decision.BLOCKED
+
+    @property
+    def is_masked(self) -> bool:
+        """True when ``output`` carries a masked form of the input
+        (``MODIFIED``, ``ANONYMIZED``, ``REDACTED``). Use ``output`` instead
+        of the original input then."""
+        return self.decision in (Decision.MODIFIED, Decision.ANONYMIZED, Decision.REDACTED)
 
     @property
     def is_pending_approval(self) -> bool:

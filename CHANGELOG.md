@@ -4,6 +4,26 @@ All notable changes to `palveron-sdk` will be documented in this file.
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] — 2026-12-12
+
+### Added
+- `Decision.ANONYMIZED` and `Decision.REDACTED`. The gateway sends them with
+  HTTP 200 when its built-in protection masked personal data (`ANONYMIZED`)
+  or a credential (`REDACTED`). Before, the SDK turned both into
+  `Decision.ERROR`; now `decision` names what happened and `output` carries
+  the masked text, as for `MODIFIED`.
+- `VerifyResponse.is_masked` — `True` for `MODIFIED`, `ANONYMIZED` and
+  `REDACTED`: use `output` instead of the original input.
+- `tests/test_decisions.py` holds the list of decisions `/api/v1/verify`
+  sends, with the gateway source of each value.
+
+### Changed
+- An unknown decision value still becomes `Decision.ERROR` (never a pass);
+  the docstring now says so and lists the values the gateway sends.
+- README: decision table; the API table lists `verify()` as it is and no
+  longer names `list_policies()`, which the SDK does not have; Flare
+  anchoring is described as a project setting, not as automatic.
+
 ## [1.1.0] — 2026-05-19
 
 ### Changed
