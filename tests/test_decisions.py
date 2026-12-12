@@ -31,6 +31,7 @@ pytest-compatible; also runnable standalone (``python tests/test_decisions.py``)
 
 import asyncio
 import json
+import logging
 import os
 import sys
 
@@ -141,6 +142,109 @@ def test_metadata_agent_id_is_sent_unchanged():
     client.verify(VerifyRequest(prompt="x", metadata={"agent_id": "agent-007"}))
     assert len(seen) == 1
     assert seen[0]["metadata"] == {"agent_id": "agent-007"}
+
+
+class _Captured(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.messages = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+
+def _parse_logged(body, status):
+    handler = _Captured()
+    log = logging.getLogger("palveron")
+    log.addHandler(handler)
+    try:
+        r = _parse_verify_response(body, 1.0, http_status=status)
+    finally:
+        log.removeHandler(handler)
+    return r, handler.messages
+
+
+def test_200_without_a_decision_is_error_never_a_pass():
+    # A proxy or captive portal answering with JSON: no `decision` field.
+    for body in ({"trace_id": "t"}, {}, {"decision": "", "output": "x"}, {"decision": None}):
+        r, logged = _parse_logged(body, 200)
+        assert r.decision is Decision.ERROR, body
+        assert not r.is_allowed
+        assert any("without a readable decision" in m for m in logged), body
+
+
+def test_other_success_status_without_a_decision_is_error():
+    for status in (201, 204, None):
+        r, logged = _parse_logged({}, status)
+        assert r.decision is Decision.ERROR, status
+        assert logged, status
+
+
+def test_202_403_429_without_a_decision_keep_their_mapping():
+    # Counter-player: these statuses name an outcome on their own.
+    expected = {202: Decision.PENDING_APPROVAL, 403: Decision.BLOCKED, 429: Decision.RATE_LIMITED}
+    for status, decision in expected.items():
+        r, logged = _parse_logged({}, status)
+        assert r.decision is decision, status
+        assert logged == [], status
+
+
+def test_200_with_passed_is_still_passed():
+    # Counter-player: a readable decision is read as before.
+    r, logged = _parse_logged(_body("PASSED", "x"), 200)
+    assert r.decision is Decision.PASSED
+    assert r.is_allowed
+    assert logged == []
+
+
+def test_sync_client_200_without_decision_is_error():
+    client = Palveron(api_key="pv_live_test", base_url="https://gw.test")
+    client._client = httpx.Client(
+        base_url="https://gw.test",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"status": "ok"})),
+    )
+    r = client.verify("hello")
+    assert r.decision is Decision.ERROR
+    assert not r.is_allowed
+    assert r.http_status == 200
+
+
+def test_reason_is_text_for_a_structured_error_body():
+    body = {"error": {"code": "forbidden", "message": "Not allowed", "request_id": "req-9"}}
+    r = _parse_verify_response(body, 1.0, http_status=403)
+    assert isinstance(r.reason, str)
+    assert r.reason == "Not allowed (code: forbidden, request_id: req-9)"
+    assert r.decision is Decision.BLOCKED
+
+
+def test_reason_is_text_for_partial_and_legacy_error_bodies():
+    cases = {
+        "Rate limit exceeded": {"error": "Rate limit exceeded"},
+        "code: forbidden": {"error": {"code": "forbidden"}},
+        "Nope": {"error": {"message": "Nope"}},
+        "": {},
+    }
+    for expected, body in cases.items():
+        r = _parse_verify_response(body, 1.0, http_status=403)
+        assert isinstance(r.reason, str), body
+        assert r.reason == expected, body
+
+
+def test_body_reason_wins_over_error_text():
+    # Counter-player: a verdict's own reason is passed through unchanged.
+    r = _parse_verify_response({"decision": "BLOCKED", "reason": "rule x", "error": "e"}, 1.0, http_status=403)
+    assert r.reason == "rule x"
+
+
+def test_sync_client_403_error_body_gives_text_reason():
+    body = {"error": {"code": "forbidden", "message": "Not allowed", "request_id": "req-9"}}
+    client = Palveron(api_key="pv_live_test", base_url="https://gw.test")
+    client._client = httpx.Client(
+        base_url="https://gw.test",
+        transport=httpx.MockTransport(lambda request: httpx.Response(403, json=body)),
+    )
+    r = client.verify("hello")
+    assert r.reason == "Not allowed (code: forbidden, request_id: req-9)"
 
 
 if __name__ == "__main__":

@@ -20,6 +20,19 @@ This project follows [Semantic Versioning](https://semver.org/).
 ### Changed
 - An unknown decision value still becomes `Decision.ERROR` (never a pass);
   the docstring now says so and lists the values the gateway sends.
+- A `verify()` answer with HTTP 200 (or any status other than 202, 403 and
+  429) and no readable `decision` is now `Decision.ERROR`, with a warning in
+  the `palveron` logger like an unknown value — before it was `PASSED`, so
+  `is_allowed` was `True` for an answer that carried no verdict. The gateway
+  never sends such an answer; a proxy or captive portal answering with JSON
+  does. 202, 403 and 429 without `decision` keep their mapping
+  (`PENDING_APPROVAL`, `BLOCKED`, `RATE_LIMITED`). Released as a minor
+  version: no API changes, and the only answer that changes is one the
+  gateway does not produce — it no longer passes unchecked.
+- `VerifyResponse.reason` is always text. For an error body it is the
+  message with code and request id (`"Not allowed (code: forbidden,
+  request_id: req-9)"`); before, a structured error body
+  (`{"error": {...}}`) put the object itself into `reason`.
 - README: decision table; the API table lists `verify()` as it is and no
   longer names `list_policies()`, which the SDK does not have; Flare
   anchoring is described as a project setting, not as automatic.

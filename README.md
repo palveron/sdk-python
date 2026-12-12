@@ -56,7 +56,7 @@ print(result.decision, result.output, result.trace_id)
 | `PENDING_APPROVAL` | 202 | A person must approve first | Pause |
 | `BLOCKED` | 403 | The input must not proceed | Stop |
 
-`RATE_LIMITED` is set by the SDK when the gateway answers 429 (`retry_after_ms` carries the wait). `ERROR` means the SDK could not read the decision — for example a value newer than this SDK version; it is never a pass. `ALLOWED` and `POLICY_CHANGE` remain for compatibility; `/api/v1/verify` does not send them.
+`RATE_LIMITED` is set by the SDK when the gateway answers 429 (`retry_after_ms` carries the wait). `ERROR` means the SDK could not read the decision — for example a value newer than this SDK version, or a 200 answer without a `decision` (as a proxy or captive portal may send); it is never a pass. `reason` is always text; for an error body it carries the message, code and request id. `ALLOWED` and `POLICY_CHANGE` remain for compatibility; `/api/v1/verify` does not send them.
 
 ## Async Support
 
