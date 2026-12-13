@@ -36,7 +36,7 @@ from typing import Any, Dict, Optional, Sequence
 
 import httpx
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 __all__ = [
     "Palveron",
     "AsyncPalveron",
@@ -63,26 +63,35 @@ class Decision(str, Enum):
     """
     Governance decision returned by ``/api/v1/verify``.
 
-    The gateway emits ``PASSED`` (Sprint 73+); ``ALLOWED`` is preserved
-    as an alias for older deployments. ``RATE_LIMITED`` is synthesised
-    client-side when the gateway returns 429, so callers can branch on
-    ``decision`` uniformly instead of catching an exception just for
-    rate-limit hits.
+    Every value the gateway can put into the ``decision`` field of a
+    ``/api/v1/verify`` answer has its own member (read from the gateway's
+    answer paths, held by ``tests/test_decisions.py``):
 
-    HTTP status code mapping (Sprint 87):
+    * ``PASSED`` → 200 — no rule restricted the input.
+    * ``MODIFIED`` → 200 — a rule masked or rewrote the input; use ``output``.
+    * ``ANONYMIZED`` → 200 — the built-in protection masked personal data
+      (names, e-mail addresses, …); use ``output``.
+    * ``REDACTED`` → 200 — the built-in protection masked a credential
+      (password, API key, private key, token); use ``output``.
+    * ``FLAGGED`` → 200 — a rule flagged the input; it passes unchanged.
+    * ``PENDING_APPROVAL`` → 202 — a person must approve before it proceeds.
+    * ``BLOCKED`` → 403 — the input must not proceed.
 
-    * ``PASSED`` / ``ALLOWED`` / ``MODIFIED`` / ``FLAGGED`` /
-      ``POLICY_CHANGE`` → 200 OK
-    * ``PENDING_APPROVAL`` → 202 Accepted
-    * ``BLOCKED`` → 403 Forbidden
-    * ``RATE_LIMITED`` → 429 Too Many Requests
-    * ``ERROR`` → transport/internal failure
+    ``ALLOWED`` and ``POLICY_CHANGE`` are kept for compatibility with code
+    written against earlier versions; ``/api/v1/verify`` does not send them.
+    ``RATE_LIMITED`` is synthesised client-side when the gateway answers 429,
+    so callers can branch on ``decision`` instead of catching an exception.
+    ``ERROR`` stands for an answer the SDK cannot read — including a decision
+    value this SDK version does not know, and a 200 answer without a
+    ``decision``. It is never a pass: ``is_allowed`` is ``False`` for it.
     """
 
     PASSED = "PASSED"
     ALLOWED = "ALLOWED"
     BLOCKED = "BLOCKED"
     MODIFIED = "MODIFIED"
+    ANONYMIZED = "ANONYMIZED"
+    REDACTED = "REDACTED"
     FLAGGED = "FLAGGED"
     PENDING_APPROVAL = "PENDING_APPROVAL"
     POLICY_CHANGE = "POLICY_CHANGE"
@@ -91,8 +100,8 @@ class Decision(str, Enum):
 
     @classmethod
     def _missing_(cls, value: Any) -> "Decision":
-        # Forward-compat: unknown decisions from a newer gateway should
-        # not raise — surface as ERROR so the caller can decide.
+        # Forward-compat: an unknown decision from a newer gateway does not
+        # raise — it surfaces as ERROR (never a pass) so the caller decides.
         logger.warning("Unknown Decision value from gateway: %r — falling back to ERROR", value)
         return cls.ERROR
 
@@ -177,7 +186,11 @@ class VerifyResponse:
     """Governance verification response."""
 
     decision: Decision
+    #: The text to use downstream. For ``MODIFIED``, ``ANONYMIZED`` and
+    #: ``REDACTED`` it is the masked form of the input (see ``is_masked``).
     output: str
+    #: Always text: the body's ``reason`` or, for an error body, its message
+    #: with code and request id (``""`` when the answer carries neither).
     reason: str
     trace_id: str
     integrity_hash: str
@@ -201,6 +214,13 @@ class VerifyResponse:
     @property
     def is_blocked(self) -> bool:
         return self.decision == Decision.BLOCKED
+
+    @property
+    def is_masked(self) -> bool:
+        """True when ``output`` carries a masked form of the input
+        (``MODIFIED``, ``ANONYMIZED``, ``REDACTED``). Use ``output`` instead
+        of the original input then."""
+        return self.decision in (Decision.MODIFIED, Decision.ANONYMIZED, Decision.REDACTED)
 
     @property
     def is_pending_approval(self) -> bool:
@@ -367,14 +387,18 @@ def _parse_verify_response(
     raw_decision = data.get("decision")
     if raw_decision:
         decision = Decision(raw_decision)
-    elif http_status is not None:
-        decision = _decision_from_status(http_status)
     else:
-        decision = Decision.ERROR
+        decision = _decision_from_status(http_status)
+        if decision is Decision.ERROR:
+            # Without a readable decision only 202/403/429 name an outcome.
+            # A 200 without one is no verdict — the gateway never sends it, a
+            # proxy or captive portal answering with JSON does — so it is never
+            # a pass.
+            logger.warning(
+                "Verify answer without a readable decision (HTTP %s) — falling back to ERROR", http_status
+            )
 
-    # Fall back to body.error when the body has no `reason` field
-    # (notably 429 rate-limit responses use a different body shape).
-    reason = data.get("reason") or data.get("error") or ""
+    reason = _reason_text(data)
 
     return VerifyResponse(
         decision=decision,
@@ -393,18 +417,39 @@ def _parse_verify_response(
     )
 
 
-def _decision_from_status(status: int) -> Decision:
+def _decision_from_status(status: int | None) -> Decision:
     """Synthesise a Decision from an HTTP status code when the response
-    body has no `decision` field (notably 429 rate-limit responses)."""
+    body has no `decision` field (notably 429 rate-limit responses).
+
+    Only 202, 403 and 429 name an outcome on their own. Every other status —
+    200 included — without a readable ``decision`` is ``ERROR``, never a pass.
+    """
     if status == 429:
         return Decision.RATE_LIMITED
     if status == 403:
         return Decision.BLOCKED
     if status == 202:
         return Decision.PENDING_APPROVAL
-    if 200 <= status < 300:
-        return Decision.PASSED
     return Decision.ERROR
+
+
+def _reason_text(data: dict[str, Any]) -> str:
+    """``VerifyResponse.reason`` as text, never a dict.
+
+    The body's ``reason`` when it is text; otherwise the gateway's error body
+    (structured ``{"error": {"code", "message", "request_id"}}`` or legacy
+    ``{"error": "<message>"}``) as ``"<message> (code: …, request_id: …)"``
+    with the parts it carries; ``""`` when there is none.
+    """
+    reason = data.get("reason")
+    if isinstance(reason, str) and reason:
+        return reason
+    err = _parse_error_body(data)
+    details = [f"{key}: {err[key]}" for key in ("code", "request_id") if err[key]]
+    message = err["message"] or ""
+    if details:
+        return f"{message} ({', '.join(details)})" if message else ", ".join(details)
+    return message
 
 
 def _parse_retry_after(value: Optional[str]) -> Optional[int]:

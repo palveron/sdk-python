@@ -36,10 +36,27 @@ result = client.verify("Transfer $50,000 to account DE89370400440532013000")
 if result.is_blocked:
     raise RuntimeError(f"Blocked by policy: {result.reason}")
 
-# result.output is the (possibly sanitized) prompt — always use it
-# instead of the raw input so downstream LLMs never see PII / secrets.
-print(result.output, result.trace_id)
+# result.output is the text to use downstream — masked when
+# result.is_masked (MODIFIED / ANONYMIZED / REDACTED). Always use it instead
+# of the raw input so downstream LLMs never see masked personal data or secrets.
+print(result.decision, result.output, result.trace_id)
 ```
+
+## Decisions
+
+`result.decision` is a `Decision` member. These are the values `/api/v1/verify` sends:
+
+| Decision | HTTP | Meaning | What to do |
+|----------|------|---------|------------|
+| `PASSED` | 200 | No rule restricted the input | Proceed with `output` |
+| `MODIFIED` | 200 | A rule masked or rewrote the input | Proceed with `output` (masked) |
+| `ANONYMIZED` | 200 | The built-in protection masked personal data | Proceed with `output` (masked) |
+| `REDACTED` | 200 | The built-in protection masked a credential | Proceed with `output` (masked) |
+| `FLAGGED` | 200 | A rule flagged the input; it passes unchanged | Proceed, log |
+| `PENDING_APPROVAL` | 202 | A person must approve first | Pause |
+| `BLOCKED` | 403 | The input must not proceed | Stop |
+
+`RATE_LIMITED` is set by the SDK when the gateway answers 429 (`retry_after_ms` carries the wait). `ERROR` means the SDK could not read the decision — for example a value newer than this SDK version, or a 200 answer without a `decision` (as a proxy or captive portal may send); it is never a pass. `reason` is always text; for an error body it carries the message, code and request id. `ALLOWED` and `POLICY_CHANGE` remain for compatibility; `/api/v1/verify` does not send them.
 
 ## Async Support
 
@@ -61,7 +78,7 @@ asyncio.run(main())
 - **Trace Verification** — every decision logged with an integrity hash for tamper detection
 - **Multi-modal attachments** — `Attachment.from_file()` and `Attachment.from_bytes()` with auto MIME detection
 - **Agentic / MCP context** — pass `RequestContext` so the audit trail records the tool chain, not just the prompt
-- **Blockchain Attestation** — high-severity traces anchored to Flare for cryptographic audit trails
+- **Blockchain Attestation** — when Flare anchoring is active for your project, the gateway anchors its traces on the Flare network set there; `flare_status` reports the state at answer time
 - **EU AI Act / DORA / GDPR / NIST AI RMF** — compliance-ready audit fields out of the box
 
 ## Configuration
@@ -84,10 +101,9 @@ Full reference at **[docs.palveron.com/sdks](https://docs.palveron.com/sdks)**. 
 
 | Method | Description |
 |--------|-------------|
-| `verify(prompt, *, attachments=None, context=None, metadata=None)` | Core governance check. Returns `VerifyResponse`. |
+| `verify(prompt_or_request)` | Core governance check — a string, or a `VerifyRequest` with `metadata`, `attachments`, `context`. Returns `VerifyResponse`. |
 | `check(prompt)` | Quick text-only verification — convenience wrapper around `verify`. |
 | `verify_file(prompt, path)` | Read a local file, base64-encode it, send it as an attachment. |
-| `list_policies(env="prod")` | List all active policies for the project. |
 | `health()` | Gateway health-check endpoint. |
 | `diagnostics` | Property — returns SDK version, base URL, timeout, retry config, circuit state. |
 
